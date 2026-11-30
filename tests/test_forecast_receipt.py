@@ -341,3 +341,45 @@ def test_january_manual_prepare_and_status_namespace(tmp_path, monkeypatch):
     assert workflow.governing(schedule)["id"] == 2
     with pytest.raises(ValueError, match="Outside"):
         workflow.window(schedule.closes + timedelta(seconds=1), schedule)
+
+    from datetime import timezone
+    import subprocess
+    sha = "d"*40
+    entries = []
+    files = {}
+    writes = []
+    clock = [stamp]
+    monkeypatch.setattr(workflow, "now", lambda: clock[0])
+    def fake(path, payload=None, paginate=False):
+        if payload is not None: writes.append(path)
+        if paginate: return [[dict(context=workflow.CONTEXT, id=1, creator={"login": workflow.OWNER}, created_at=stamp.isoformat())], entries]
+        if path=="user": return {"login":workflow.OWNER}
+        if path.endswith(workflow.AMENDMENT): return {"tree":{"sha":"anchor"}}
+        if path.endswith("/git/trees"):
+            item,=payload["tree"]; assert item["path"].endswith("/2027-01.json")
+            files["receipt"]=item["content"];return {"sha":"tree"}
+        if path.endswith("/git/commits"): return {"sha":sha}
+        if "/matching-refs/" in path: assert path.endswith("/receipts/2027-01");return []
+        if path.endswith("/git/refs"): assert payload["ref"]=="refs/heads/receipts/2027-01";return {}
+        if "/contents/" in path:
+            assert path.endswith("/2027-01.json?ref="+sha)
+            return {"content":b64encode(files["receipt"].encode()).decode()}
+        assert path.endswith("/statuses/"+workflow.FREEZE)
+        assert payload["context"]=="prospective-vix/v1/receipt/2027-01"
+        entries.append(dict(payload,id=2,created_at=schedule.closes.astimezone(timezone.utc).isoformat(),creator={"login":workflow.OWNER}))
+        raise subprocess.CalledProcessError(1,"mock lost response")
+    monkeypatch.setattr(workflow,"api",fake)
+    clock[0]=schedule.closes
+    with pytest.raises(subprocess.CalledProcessError):
+        workflow.publish(vault,receipt,schedule)
+    with pytest.raises(ValueError,match="already governs"):
+        workflow.publish(vault,receipt,schedule)
+    clock[0]=schedule.closes+timedelta(seconds=1)
+    count=len(writes)
+    assert workflow.recover(vault,schedule)["disposition"]=="VERIFIED_FORECAST"
+    entries[0]["created_at"]=clock[0].isoformat()
+    assert workflow.recover(vault,schedule)["disposition"]=="FORECAST_EXCLUDED"
+    assert len(writes)==count
+    (vault/"VIXCLS").write_bytes(b"altered")
+    with pytest.raises(ValueError,match="hash mismatch"):
+        workflow.build(vault,stamp,schedule)
