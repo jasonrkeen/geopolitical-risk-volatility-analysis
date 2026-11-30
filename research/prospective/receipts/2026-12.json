@@ -1,0 +1,49 @@
+{
+  "target": "2026-12",
+  "cutoff": "2026-11-30T23:59:59-05:00",
+  "issued_at": "2026-11-30T21:38:05.011561+00:00",
+  "protocol_sha": "893944e784ce1d1f5104eb1c1529c9d132f9f8ae",
+  "amendment_sha": "2d58c32afb1197a4f5103b6e9bc0a1200aa78bfc",
+  "sources": {
+    "VIXCLS": {
+      "url": "https://alfred.stlouisfed.org/graph/alfredgraph.csv?id=VIXCLS&vintage_date=2026-11-30",
+      "vintage": "2026-11-30",
+      "retrieved_at": "2026-11-30T21:37:57.053077+00:00",
+      "sha256": "a82bb0da6d4085af5e2441d6ffb7b123b9a25eadc8a39160abc012b32555420c"
+    },
+    "DCOILBRENTEU": {
+      "url": "https://alfred.stlouisfed.org/graph/alfredgraph.csv?id=DCOILBRENTEU&vintage_date=2026-11-30",
+      "vintage": "2026-11-30",
+      "retrieved_at": "2026-11-30T21:37:59.873863+00:00",
+      "sha256": "aa898bbc0deeb0cfc8073e590192ce52eb82c01c23bedfbe3f620a9891333379"
+    },
+    "FEDFUNDS": {
+      "url": "https://alfred.stlouisfed.org/graph/alfredgraph.csv?id=FEDFUNDS&vintage_date=2026-11-30",
+      "vintage": "2026-11-30",
+      "retrieved_at": "2026-11-30T21:38:01.475083+00:00",
+      "sha256": "24581a9645447bf9c1a6cd9f66f0af9a60b0c7d518a19621158876a85beaa2b1"
+    },
+    "CPIAUCSL": {
+      "url": "https://alfred.stlouisfed.org/graph/alfredgraph.csv?id=CPIAUCSL&vintage_date=2026-11-30",
+      "vintage": "2026-11-30",
+      "retrieved_at": "2026-11-30T21:38:02.146170+00:00",
+      "sha256": "eed10d453e21eb858e320c5bf18215fd0071fdc39110a328f857b66168f25d2e"
+    },
+    "GPR": {
+      "url": "https://raw.githubusercontent.com/iacoviel/iacoviel.github.io/70dde84e9cdc2149433d7b4858d33132172dbc4f/gpr_files/data_gpr_export.xls",
+      "vintage": "2026-11-30",
+      "lookup_sha256": "e4fe977072605e7b38cc93b8ba583424cc081a75821feffb087962c4caa03302",
+      "gpr_sha": "70dde84e9cdc2149433d7b4858d33132172dbc4f",
+      "gpr_committer_time_utc": "2026-11-02T15:13:53+00:00",
+      "retrieved_at": "2026-11-30T21:38:04.650358+00:00",
+      "sha256": "32e54b08df4cbc2954c3b89970008a7a3a2f2e94ed4184135908248e4d01cd83"
+    }
+  },
+  "feature_periods": {
+    "vix": "2026-11",
+    "brent": "2026-10",
+    "fed": "2026-10",
+    "gpr": "2026-10"
+  },
+  "exclusion": "VIX coverage differs from frozen November sessions"
+}
