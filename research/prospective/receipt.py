@@ -1,8 +1,9 @@
-"""Owner-run receipt workflow for the 2026-12 VIX target (Amendment A1)."""
+"""Owner-run receipt workflow for prospective VIX targets (Amendment A1)."""
 from __future__ import annotations
 
 import argparse
 import base64
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO
@@ -25,23 +26,45 @@ FREEZE = "893944e784ce1d1f5104eb1c1529c9d132f9f8ae"
 AMENDMENT = "2d58c32afb1197a4f5103b6e9bc0a1200aa78bfc"
 OWNER = "jasonrkeen"
 REPO = f"{OWNER}/geopolitical-risk-volatility-analysis"
-TARGET = "2026-12"
-DAY = "2026-11-30"
-CONTEXT = f"prospective-vix/v1/receipt/{TARGET}"
-BRANCH = f"receipts/{TARGET}"
-RECEIPT = f"research/prospective/receipts/{TARGET}.json"
 EASTERN = ZoneInfo("America/New_York")
-OPEN = datetime(2026, 11, 30, 16, 30, tzinfo=EASTERN)
-CLOSE = datetime(2026, 11, 30, 23, 59, 59, tzinfo=EASTERN)
+
+
+@dataclass(frozen=True)
+class Schedule:
+    target: str
+    day: str
+    opens: datetime = field(init=False)
+    closes: datetime = field(init=False)
+    context: str = field(init=False)
+    branch: str = field(init=False)
+    receipt: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        day = datetime.fromisoformat(self.day).replace(tzinfo=EASTERN)
+        object.__setattr__(self, "opens", day.replace(hour=16, minute=30))
+        object.__setattr__(self, "closes", day.replace(hour=23, minute=59, second=59))
+        object.__setattr__(self, "context", f"prospective-vix/v1/receipt/{self.target}")
+        object.__setattr__(self, "branch", f"receipts/{self.target}")
+        object.__setattr__(self, "receipt", f"research/prospective/receipts/{self.target}.json")
+
+
+SCHEDULES = {
+    "2026-12": Schedule("2026-12", "2026-11-30"),
+    "2027-01": Schedule("2027-01", "2026-12-31"),
+}
+DEFAULT = SCHEDULES["2026-12"]
+TARGET, DAY = DEFAULT.target, DEFAULT.day
+OPEN, CLOSE = DEFAULT.opens, DEFAULT.closes
+CONTEXT, BRANCH, RECEIPT = DEFAULT.context, DEFAULT.branch, DEFAULT.receipt
 
 
 def now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def window(stamp: datetime) -> None:
-    if stamp.tzinfo is None or not OPEN <= stamp <= CLOSE:
-        raise ValueError("Outside the November 30 issuance window (16:30–23:59:59 Eastern)")
+def window(stamp: datetime, schedule: Schedule = DEFAULT) -> None:
+    if stamp.tzinfo is None or not schedule.opens <= stamp <= schedule.closes:
+        raise ValueError(f"Outside the {schedule.day} issuance window (16:30–23:59:59 Eastern)")
 
 
 def frozen(name: str) -> bytes:
@@ -60,15 +83,15 @@ def gpr_url(sha: str) -> str:
     return f"https://raw.githubusercontent.com/{GPR_REPO}/{sha}/{GPR_PATH}"
 
 
-def capture(vault: Path) -> None:
-    window(now())
+def capture(vault: Path, schedule: Schedule = DEFAULT) -> None:
+    window(now(), schedule)
     vault.mkdir(parents=True, exist_ok=False)
     sources = {}
     for name in (*SERIES, "GPR"):
-        url = (f"https://alfred.stlouisfed.org/graph/alfredgraph.csv?id={name}&vintage_date={DAY}"
+        url = (f"https://alfred.stlouisfed.org/graph/alfredgraph.csv?id={name}&vintage_date={schedule.day}"
                if name != "GPR" else f"https://api.github.com/repos/{GPR_REPO}/commits"
-               f"?path={GPR_PATH}&until={DAY}T23:59:59Z&per_page=1")
-        record = {"url": url, "vintage": DAY}
+               f"?path={GPR_PATH}&until={schedule.day}T23:59:59Z&per_page=1")
+        record = {"url": url, "vintage": schedule.day}
         try:
             if name == "GPR":
                 history = download(url)
@@ -76,7 +99,7 @@ def capture(vault: Path) -> None:
                 record["lookup_sha256"] = sha256(history).hexdigest()
                 commit = json.loads(history)[0]
                 commit_time = pd.Timestamp(commit["commit"]["committer"]["date"])
-                if commit_time > min(pd.Timestamp(now()), pd.Timestamp(DAY + "T23:59:59Z")):
+                if commit_time > min(pd.Timestamp(now()), pd.Timestamp(schedule.day + "T23:59:59Z")):
                     raise ValueError("GPR commit exceeds eligible time")
                 url = gpr_url(commit["sha"])
                 record.update(url=url, gpr_sha=commit["sha"],
@@ -112,20 +135,22 @@ def retained_bytes(vault: Path, sources: dict) -> dict[str, bytes]:
     return evidence
 
 
-def build(vault: Path, issued: datetime) -> dict:
-    window(issued)
+def build(vault: Path, issued: datetime, schedule: Schedule = DEFAULT) -> dict:
+    window(issued, schedule)
     sources = json.loads((vault / "manifest.json").read_text(encoding="utf8"))
-    receipt = dict(target=TARGET, cutoff=CLOSE.isoformat(), issued_at=issued.isoformat(),
+    month = pd.Period(schedule.target, "M")
+    origin, reference = str(month - 1), str(month - 2)
+    receipt = dict(target=schedule.target, cutoff=schedule.closes.isoformat(), issued_at=issued.isoformat(),
                    protocol_sha=FREEZE, amendment_sha=AMENDMENT, sources=sources,
-                   feature_periods=dict(vix="2026-11", brent="2026-10", fed="2026-10", gpr="2026-10"))
+                   feature_periods=dict(vix=origin, brent=reference, fed=reference, gpr=reference))
     evidence = retained_bytes(vault, sources)
     fred = {}
     try:
         for name in (*SERIES, "GPR"):
             r = sources[name]
             stamp = datetime.fromisoformat(r.get("retrieved_at") or r["attempted_at"])
-            window(stamp)
-            if stamp > issued or r["vintage"] != DAY:
+            window(stamp, schedule)
+            if stamp > issued or r["vintage"] != schedule.day:
                 raise ValueError(f"Invalid provenance for {name}")
             if "error" in r:
                 raise ValueError(f"{name} acquisition failed: {r['error']}")
@@ -136,7 +161,7 @@ def build(vault: Path, issued: datetime) -> dict:
                 commit_time = pd.Timestamp(meta["commit"]["committer"]["date"])
                 if (r["url"] != gpr_url(meta["sha"]) or r["gpr_sha"] != meta["sha"]
                         or commit_time != pd.Timestamp(r["gpr_committer_time_utc"])
-                        or commit_time > min(pd.Timestamp(stamp), pd.Timestamp(DAY + "T23:59:59Z"))):
+                        or commit_time > min(pd.Timestamp(stamp), pd.Timestamp(schedule.day + "T23:59:59Z"))):
                     raise ValueError("Invalid GPR provenance")
                 gpr = pd.read_excel(BytesIO(raw), usecols=["month", *COUNTRIES]).set_index("month")
                 months = pd.to_datetime(gpr.index, errors="coerce")
@@ -151,16 +176,16 @@ def build(vault: Path, issued: datetime) -> dict:
                 if dates.hasnans:
                     raise ValueError(f"Malformed observation date in {name}")
                 df.index = dates
-                if (r["url"] != f"https://alfred.stlouisfed.org/graph/alfredgraph.csv?id={name}&vintage_date={DAY}"
-                        or list(df.columns) != [f"{name}_20261130"] or not df.index.is_unique):
+                if (r["url"] != f"https://alfred.stlouisfed.org/graph/alfredgraph.csv?id={name}&vintage_date={schedule.day}"
+                        or list(df.columns) != [f"{name}_{schedule.opens:%Y%m%d}"] or not df.index.is_unique):
                     raise ValueError(f"Invalid {name} vintage or duplicate dates")
-                fred[name] = df.sort_index().loc[:DAY].iloc[:, 0].dropna()
+                fred[name] = df.sort_index().loc[:schedule.day].iloc[:, 0].dropna()
         expected = pd.to_datetime(pd.read_csv(BytesIO(frozen("sessions.csv")))["session_date"])
-        expected = pd.DatetimeIndex(expected[expected.dt.to_period("M") == "2026-11"])
+        expected = pd.DatetimeIndex(expected[expected.dt.to_period("M") == origin])
         observed = fred["VIXCLS"].index
-        if not expected.equals(observed[observed.to_period("M") == "2026-11"]):
-            raise ValueError("VIX coverage differs from frozen November sessions")
-        row = features(pd.Period(TARGET, "M"), Snapshot(fred, gpr.rename(columns=COUNTRIES), []))
+        if not expected.equals(observed[observed.to_period("M") == origin]):
+            raise ValueError(f"VIX coverage differs from frozen {schedule.opens:%B} sessions")
+        row = features(pd.Period(schedule.target, "M"), Snapshot(fred, gpr.rename(columns=COUNTRIES), []))
         receipt["feature_periods"]["cpi"] = row["cpi_month"]
         models = json.loads(frozen("models.json"))["models"]
         values = {name: float(row[name]) for name in models["enhanced"] if name != "const"}
@@ -185,10 +210,10 @@ def api(path: str, payload: dict | None = None, paginate: bool = False):
     return json.loads(subprocess.check_output(cmd, input=None if payload is None else json.dumps(payload).encode()))
 
 
-def governing() -> dict | None:
+def governing(schedule: Schedule = DEFAULT) -> dict | None:
     pages = api(f"repos/{REPO}/commits/{FREEZE}/statuses?per_page=100", paginate=True)
     candidates = (s for page in pages for s in page if s["creator"]["login"] == OWNER
-                  and s["context"] == CONTEXT)
+                  and s["context"] == schedule.context)
     return min(candidates, key=lambda s: (s["created_at"], s["id"]), default=None)
 
 
@@ -196,9 +221,9 @@ def receipt_content(receipt: dict) -> bytes:
     return json.dumps(receipt, indent=2, allow_nan=False).encode() + b"\n"
 
 
-def recover(vault: Path) -> dict:
+def recover(vault: Path, schedule: Schedule = DEFAULT) -> dict:
     """Reconcile the first registered entry using GETs only, at any time."""
-    first = governing()
+    first = governing(schedule)
     audit = {"first": first, "checked_at": now().isoformat(), "disposition": "NO_ENTRY"}
     if first is not None:
         try:
@@ -207,14 +232,14 @@ def recover(vault: Path) -> dict:
             if not match:
                 raise ValueError("Invalid immutable target URL")
             server = datetime.fromisoformat(first["created_at"].replace("Z", "+00:00"))
-            window(server)
-            stored = api(f"repos/{REPO}/contents/{RECEIPT}?ref={match[1]}")
+            window(server, schedule)
+            stored = api(f"repos/{REPO}/contents/{schedule.receipt}?ref={match[1]}")
             remote = base64.b64decode("".join(stored["content"].split()), validate=True)
             receipt = json.loads((vault / "receipt.json").read_text(encoding="utf8"))
             if remote != receipt_content(receipt):
                 raise ValueError("Governing receipt differs from the prepared candidate")
             issued = datetime.fromisoformat(receipt["issued_at"])
-            if issued > server or receipt != build(vault, issued):
+            if issued > server or receipt != build(vault, issued, schedule):
                 raise ValueError("Governing receipt failed issuance or provenance validation")
             audit["disposition"] = "FORECAST_EXCLUDED" if "exclusion" in receipt else "VERIFIED_FORECAST"
             if "exclusion" in receipt:
@@ -223,7 +248,7 @@ def recover(vault: Path) -> dict:
             audit.update(disposition="FORECAST_EXCLUDED", reason=str(exc))
         except subprocess.CalledProcessError:
             audit.update(disposition="UNVERIFIED", reason="GitHub read failed; retry recovery")
-    elif now() > CLOSE:
+    elif now() > schedule.closes:
         audit["disposition"] = "MISSED_RECEIPT"
     # Keep the original publish response if present. Replace atomically after reconciliation.
     path = vault / "registration.json"
@@ -237,14 +262,14 @@ def recover(vault: Path) -> dict:
     return audit
 
 
-def publish(vault: Path, receipt: dict) -> int:
-    window(now())
+def publish(vault: Path, receipt: dict, schedule: Schedule = DEFAULT) -> int:
+    window(now(), schedule)
     if api("user")["login"] != OWNER:
         raise ValueError("Registration requires the repository owner account")
-    existing = governing()
+    existing = governing(schedule)
     if existing:
         raise ValueError(f"Owner status {existing['id']} already governs; inspect it before any retry")
-    if receipt != build(vault, datetime.fromisoformat(receipt["issued_at"])):
+    if receipt != build(vault, datetime.fromisoformat(receipt["issued_at"]), schedule):
         raise ValueError("Receipt does not match retained evidence")
     # The dedicated branch is create-only. Never replace or delete a receipt.
     content = receipt_content(receipt)
@@ -252,37 +277,37 @@ def publish(vault: Path, receipt: dict) -> int:
     root = f"repos/{REPO}"
     anchor_tree = api(f"{root}/git/commits/{AMENDMENT}")["tree"]["sha"]
     tree = api(f"{root}/git/trees", {"base_tree": anchor_tree, "tree": [
-        {"path": RECEIPT, "mode": "100644", "type": "blob", "content": content.decode()}]})
-    commit = api(f"{root}/git/commits", {"message": f"File {TARGET} prospective VIX receipt",
+        {"path": schedule.receipt, "mode": "100644", "type": "blob", "content": content.decode()}]})
+    commit = api(f"{root}/git/commits", {"message": f"File {schedule.target} prospective VIX receipt",
                  "parents": [AMENDMENT], "tree": tree["sha"]})
     prefix = "refs/heads/"
-    refs = api(f"{root}/git/matching-refs/heads/{BRANCH}")
-    exact = next((r for r in refs if r["ref"] == prefix + BRANCH), None)
+    refs = api(f"{root}/git/matching-refs/heads/{schedule.branch}")
+    exact = next((r for r in refs if r["ref"] == prefix + schedule.branch), None)
     if exact is None:
-        api(f"{root}/git/refs", {"ref": prefix + BRANCH, "sha": commit["sha"]})
+        api(f"{root}/git/refs", {"ref": prefix + schedule.branch, "sha": commit["sha"]})
         sha = commit["sha"]
     else:
         sha = exact["object"]["sha"]
-    stored = api(f"{root}/contents/{RECEIPT}?ref={sha}")
+    stored = api(f"{root}/contents/{schedule.receipt}?ref={sha}")
     if "".join(stored["content"].split()) != encoded:
         raise ValueError("Reachable branch contains a different receipt; refusing replacement")
-    if governing():
+    if governing(schedule):
         raise ValueError("An owner status already governs")
     checked_at = now()
-    window(checked_at)
+    window(checked_at, schedule)
     if checked_at.replace(microsecond=0) < datetime.fromisoformat(receipt["issued_at"]):
         raise ValueError("Wait until the next second before registering the issued receipt")
-    result = api(f"{root}/statuses/{FREEZE}", {"context": CONTEXT, "state": "success",
+    result = api(f"{root}/statuses/{FREEZE}", {"context": schedule.context, "state": "success",
                  "target_url": f"https://github.com/{REPO}/commit/{sha}",
                  "description": "Filed shared exclusion" if "exclusion" in receipt else "Filed three predictions"})
-    first = governing()
+    first = governing(schedule)
     (vault / "registration.json").write_text(json.dumps({"response": result, "first": first},
                                                        indent=2), encoding="utf8")
     target_url = f"https://github.com/{REPO}/commit/{sha}"
     if not first or first["id"] != result["id"] or first["target_url"] != target_url:
         raise ValueError("Registration did not become the governing entry")
     server = datetime.fromisoformat(first["created_at"].replace("Z", "+00:00"))
-    window(server)
+    window(server, schedule)
     if server < datetime.fromisoformat(receipt["issued_at"]):
         raise ValueError("Server timestamp precedes issuance")
     return first["id"]
@@ -292,27 +317,29 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["prepare", "register", "recover"])
     parser.add_argument("--vault", type=Path, required=True, help="External private evidence directory")
+    parser.add_argument("--target", choices=SCHEDULES, default=DEFAULT.target)
     args = parser.parse_args()
+    schedule = SCHEDULES[args.target]
     vault = args.vault.resolve()
     if vault.is_relative_to(ROOT):
         parser.error("Keep retained evidence outside the repository")
     if args.action == "recover":
-        audit = recover(vault)
+        audit = recover(vault, schedule)
         print("Read-only reconciliation:", audit["disposition"], audit.get("reason", ""))
         return
-    window(now())
+    window(now(), schedule)
     path = vault / "receipt.json"
     if args.action == "prepare":
-        capture(vault)
-        receipt = build(vault, now())
+        capture(vault, schedule)
+        receipt = build(vault, now(), schedule)
         issued = now()
-        window(issued)
+        window(issued, schedule)
         receipt["issued_at"] = issued.isoformat()
         path.write_text(json.dumps(receipt, indent=2, allow_nan=False), encoding="utf8")
         print("Prepared local receipt:", path)
     else:
         receipt = json.loads(path.read_text(encoding="utf8"))
-        print("Governing GitHub status ID:", publish(vault, receipt))
+        print("Governing GitHub status ID:", publish(vault, receipt, schedule))
 
 
 if __name__ == "__main__":
