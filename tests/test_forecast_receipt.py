@@ -286,3 +286,58 @@ def test_malformed_gpr_date_is_a_shared_exclusion(synthetic, monkeypatch):
     workflow.capture(vault)
     receipt = workflow.build(vault, stamp)
     assert receipt["exclusion"] == "Malformed observation date in GPR" and "predictions" not in receipt
+
+def test_january_manual_prepare_and_status_namespace(tmp_path, monkeypatch):
+    schedule = workflow.SCHEDULES["2027-01"]
+    assert schedule.opens.isoformat() == "2026-12-31T16:30:00-05:00"
+    assert schedule.closes.isoformat() == "2026-12-31T23:59:59-05:00"
+    stamp = schedule.opens + timedelta(minutes=1)
+    monkeypatch.setattr(workflow, "now", lambda: stamp)
+    sessions = pd.read_csv(BytesIO(workflow.frozen("sessions.csv"))).session_date
+    inputs = {
+        "VIXCLS": [(d, 20) for d in sessions if d.startswith("2026-12")],
+        "DCOILBRENTEU": [("2026-11-30", 60)],
+        "FEDFUNDS": [("2026-11-01", 4)],
+        "CPIAUCSL": [("2025-11-01", 100), ("2026-11-01", 103)],
+    }
+    # A future-dated archive row must not enter the predictor.
+    inputs["VIXCLS"].append(("2027-01-04", 999))
+    def download(url):
+        if "api.github.com" in url:
+            assert "until=2026-12-31T23:59:59Z" in url
+            return json.dumps([{"sha": "c"*40, "commit": {"committer": {
+                "date": "2026-12-01T14:00:00Z"}}}]).encode()
+        if url == workflow.gpr_url("c"*40):
+            book = xlwt.Workbook()
+            sheet = book.add_sheet("GPR")
+            for i, (key, value) in enumerate(zip(["month", *workflow.COUNTRIES], ["2026-11-01", 2, 3, 4])):
+                sheet.write(0, i, key)
+                sheet.write(1, i, value)
+            output = BytesIO()
+            book.save(output)
+            return output.getvalue()
+        query = parse_qs(urlparse(url).query)
+        assert query["vintage_date"] == ["2026-12-31"]
+        name = query["id"][0]
+        return pd.DataFrame(inputs[name], columns=["observation_date", name+"_20261231"]).to_csv(index=False).encode()
+
+    monkeypatch.setattr(workflow, "download", download)
+    vault = tmp_path / "january"
+    monkeypatch.setattr("sys.argv", ["receipt", "prepare", "--target", "2027-01", "--vault", str(vault)])
+    monkeypatch.setattr(workflow, "api", lambda *a, **k: pytest.fail("GitHub write or read during prepare"))
+    workflow.main()
+    receipt = json.loads((vault / "receipt.json").read_text())
+    assert receipt["target"] == "2027-01"
+    assert receipt["feature_periods"] == dict(vix="2026-12", brent="2026-11", fed="2026-11",
+                                               gpr="2026-11", cpi="2026-11")
+    assert receipt["features"]["vix"] == 20 and len(receipt["predictions"]) == 3
+    assert schedule.receipt.endswith("/2027-01.json") and schedule.branch == "receipts/2027-01"
+    def statuses(path, paginate=False):
+        assert paginate and workflow.FREEZE in path
+        first = dict(creator={"login": workflow.OWNER}, created_at=stamp.isoformat())
+        return [[dict(first, id=1, context=workflow.CONTEXT),
+                 dict(first, id=2, context="prospective-vix/v1/receipt/2027-01")]]
+    monkeypatch.setattr(workflow, "api", statuses)
+    assert workflow.governing(schedule)["id"] == 2
+    with pytest.raises(ValueError, match="Outside"):
+        workflow.window(schedule.closes + timedelta(seconds=1), schedule)
